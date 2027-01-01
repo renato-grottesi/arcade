@@ -16,6 +16,8 @@ class PS2Mouse
     int _disabled;
     bool _timed_out;
     uint32_t _timeout_us;
+    Pio* _clk_pio;
+    uint32_t _clk_bit;
     Pio* _data_pio;
     uint32_t _data_bit;
     volatile uint8_t _isr_bit_count;
@@ -23,7 +25,8 @@ class PS2Mouse
     volatile uint8_t _isr_parity;
     volatile uint8_t _isr_pkt[3];
     volatile uint8_t _isr_byte_idx;
-    volatile uint32_t _isr_last_bit_us;
+    volatile uint32_t _isr_last_cyccnt;
+    volatile bool _isr_pkt_corrupt;
     volatile int16_t _accum_dx;
     volatile int16_t _accum_dy;
     volatile uint8_t _latest_status;

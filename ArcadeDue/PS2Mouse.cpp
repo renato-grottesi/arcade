@@ -8,6 +8,10 @@
 #include "HardwareSerial.h"
 #include "PS2Mouse.h"
 
+// Standard ARMv7-M (Cortex-M3) DWT cycle counter registers (not exposed in older CMSIS)
+#define ARM_DWT_CTRL   (*(volatile uint32_t *)0xE0001000UL)
+#define ARM_DWT_CYCCNT (*(volatile uint32_t *)0xE0001004UL)
+
 PS2Mouse* PS2Mouse::_isrInstance = NULL;
 
 void PS2Mouse::_isrThunk() {
@@ -25,13 +29,16 @@ PS2Mouse::PS2Mouse(int clock_pin, int data_pin, int mode) {
   _enabled = false;
   _timed_out = false;
   _timeout_us = 25000;
+  _clk_pio = NULL;
+  _clk_bit = 0;
   _data_pio = NULL;
   _data_bit = 0;
   _isr_bit_count = 0;
   _isr_cur_byte = 0;
   _isr_parity = 0;
   _isr_byte_idx = 0;
-  _isr_last_bit_us = 0;
+  _isr_last_cyccnt = 0;
+  _isr_pkt_corrupt = false;
   _accum_dx = 0;
   _accum_dy = 0;
   _latest_status = 0;
@@ -39,40 +46,72 @@ PS2Mouse::PS2Mouse(int clock_pin, int data_pin, int mode) {
 }
 
 void PS2Mouse::start_stream() {
+  _clk_pio = g_APinDescription[_clock_pin].pPort;
+  _clk_bit = g_APinDescription[_clock_pin].ulPin;
   _data_pio = g_APinDescription[_data_pin].pPort;
   _data_bit = g_APinDescription[_data_pin].ulPin;
+
+  // Enable Cortex-M3 hardware cycle counter (84 MHz, immune to SysTick ISR races)
+  CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
+  ARM_DWT_CTRL |= 1UL;
+
   _isr_bit_count = 0;
   _isr_byte_idx = 0;
-  _isr_last_bit_us = 0;
+  _isr_last_cyccnt = ARM_DWT_CYCCNT;
+  _isr_pkt_corrupt = false;
   _accum_dx = 0;
   _accum_dy = 0;
   _latest_status = 0;
   _has_data = false;
   _isrInstance = this;
 
-  // Release clock & data lines so the PS/2 mouse can transmit asynchronously in STREAM mode
+  // Release clock & data lines and enable SAM3X8E silicon glitch filter on both
   pull_high(_data_pin);
   pull_high(_clock_pin);
+  _clk_pio->PIO_SCIFSR = _clk_bit;
+  _clk_pio->PIO_IFER = _clk_bit;
+  _data_pio->PIO_SCIFSR = _data_bit;
+  _data_pio->PIO_IFER = _data_bit;
+
   attachInterrupt(digitalPinToInterrupt(_clock_pin), _isrThunk, FALLING);
 }
 
 void PS2Mouse::handle_clock_falling() {
-  uint32_t now = micros();
-  uint32_t dt = (uint32_t)(now - _isr_last_bit_us);
-  _isr_last_bit_us = now;
+  // Reject sub-microsecond capacitive crosstalk spikes if clock already bounced HIGH
+  if (_clk_pio->PIO_PDSR & _clk_bit) return;
 
-  // Resynchronize framing after idle gaps between bytes or packets
-  if (dt > 10000) {
+  // 84 MHz cycle counter: 84 cycles == 1 us
+  const uint32_t CYCLES_PER_US = SystemCoreClock / 1000000UL;
+  uint32_t now = ARM_DWT_CYCCNT;
+  uint32_t dt_us = (uint32_t)(now - _isr_last_cyccnt) / CYCLES_PER_US;
+
+  // Real PS/2 clock period is 60..100 us; anything < 30 us is electrical noise
+  if (dt_us < 30) return;
+  _isr_last_cyccnt = now;
+
+  // Clean packet boundary resync after > 3.5 ms idle gap
+  if (dt_us > 3500) {
     _isr_bit_count = 0;
     _isr_byte_idx = 0;
-  } else if (dt > 2500) {
+    _isr_pkt_corrupt = false;
+  } else if (_isr_pkt_corrupt) {
+    // Discard remaining edges of a corrupted packet until the next inter-packet gap
+    return;
+  } else if (_isr_bit_count > 0 && dt_us > 500) {
+    // Missing bit inside a byte (> 500 us mid-byte gap)
+    _isr_pkt_corrupt = true;
     _isr_bit_count = 0;
+    _isr_byte_idx = 0;
+    return;
   }
 
   uint8_t bit = (_data_pio->PIO_PDSR & _data_bit) ? 1 : 0;
 
   if (_isr_bit_count == 0) {
-    if (bit != 0) return; // Start bit must be 0
+    if (bit != 0) { // Start bit must be 0
+      _isr_pkt_corrupt = true;
+      return;
+    }
     _isr_cur_byte = 0;
     _isr_parity = 0;
     _isr_bit_count = 1;
@@ -84,6 +123,7 @@ void PS2Mouse::handle_clock_falling() {
     _isr_bit_count++;
   } else if (_isr_bit_count == 9) {
     if ((_isr_parity ^ bit) != 1) { // Odd parity check
+      _isr_pkt_corrupt = true;
       _isr_bit_count = 0;
       _isr_byte_idx = 0;
       return;
@@ -92,11 +132,13 @@ void PS2Mouse::handle_clock_falling() {
   } else {
     _isr_bit_count = 0;
     if (bit != 1) { // Stop bit must be 1
+      _isr_pkt_corrupt = true;
       _isr_byte_idx = 0;
       return;
     }
-    if (_isr_byte_idx == 0 && !(_isr_cur_byte & 0x08)) {
-      // PS/2 status byte always has bit 3 == 1; stay resyncing until aligned
+    if (_isr_byte_idx == 0 && (_isr_cur_byte & 0xC8) != 0x08) {
+      // Status byte must have bit 3 == 1 and overflow bits 6..7 == 0
+      _isr_pkt_corrupt = true;
       return;
     }
     _isr_pkt[_isr_byte_idx++] = _isr_cur_byte;
