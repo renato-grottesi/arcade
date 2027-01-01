@@ -25,7 +25,7 @@ Joystick_ JoystickRight(0x04);
 
 // Keyboard Matrix Size
 #define KMS 6
-const byte rows[KMS] = {42, 44, 46, 48, 50, 52};
+const byte rows[KMS] = {42, 44, 46, 48, 50, 12};
 const byte cols[KMS] = {43, 45, 47, 49, 51, 53};
 byte keys[KMS*KMS] = {0, };
 byte old_keys[KMS*KMS] = {0, };
