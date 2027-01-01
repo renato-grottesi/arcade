@@ -15,6 +15,25 @@ PS2Mouse::PS2Mouse(int clock_pin, int data_pin, int mode) {
   _initialized = false;
   _disabled = true;
   _enabled = false;
+  _timed_out = false;
+  _timeout_us = 25000;
+}
+
+bool PS2Mouse::timed_out() const {
+  return _timed_out;
+}
+
+bool PS2Mouse::wait_clock(int level) {
+  uint32_t start = micros();
+  while (digitalRead(_clock_pin) != level) {
+    if ((uint32_t)(micros() - start) >= _timeout_us) {
+      _timed_out = true;
+      pull_high(_clock_pin);
+      pull_high(_data_pin);
+      return false;
+    }
+  }
+  return true;
 }
 
 int PS2Mouse::clock_pin() {
@@ -26,6 +45,9 @@ int PS2Mouse::data_pin() {
 }
 
 void PS2Mouse::initialize() {
+  uint32_t prev_timeout = _timeout_us;
+  _timeout_us = 500000; // PS/2 reset self-test (BAT) can take up to 500 ms
+  _timed_out = false;
   pull_high(_clock_pin);
   pull_high(_data_pin);
   delay(20);
@@ -42,6 +64,7 @@ void PS2Mouse::initialize() {
   }
   delayMicroseconds(100);
   _initialized = 1;
+  _timeout_us = prev_timeout;
 }
 
 void PS2Mouse::set_mode(int data) {
@@ -125,6 +148,7 @@ void PS2Mouse::set_resolution(int resolution) {
 void PS2Mouse::write(int data) {
   char i;
   char parity = 1;
+  _timed_out = false;
   pull_high(_data_pin);
   pull_high(_clock_pin);
   delayMicroseconds(300);
@@ -133,7 +157,7 @@ void PS2Mouse::write(int data) {
   pull_low(_data_pin);
   delayMicroseconds(10);
   pull_high(_clock_pin); // Start Bit
-  while (digitalRead(_clock_pin)) {;} // wait for mouse to take control of clock)
+  if (!wait_clock(LOW)) return; // wait for mouse to take control of clock
   // clock is low, and we are clear to send data
   for (i=0; i < 8; i++) {
     if (data & 0x01) {
@@ -142,8 +166,8 @@ void PS2Mouse::write(int data) {
       pull_low(_data_pin);
     }
     // wait for clock cycle
-    while (!digitalRead(_clock_pin)) {;}
-    while (digitalRead(_clock_pin)) {;}
+    if (!wait_clock(HIGH)) return;
+    if (!wait_clock(LOW)) return;
     parity = parity ^ (data & 0x01);
     data = data >> 1;
   }
@@ -153,22 +177,41 @@ void PS2Mouse::write(int data) {
   } else {
     pull_low(_data_pin);
   }
-  while (!digitalRead(_clock_pin)) {;}
-  while (digitalRead(_clock_pin)) {;}
+  if (!wait_clock(HIGH)) return;
+  if (!wait_clock(LOW)) return;
   pull_high(_data_pin);
   delayMicroseconds(50);
-  while (digitalRead(_clock_pin)) {;}
-  while ((!digitalRead(_clock_pin)) || (!digitalRead(_data_pin))) {;} // wait for mouse to switch modes
+  if (!wait_clock(LOW)) return;
+  uint32_t start = micros();
+  while ((!digitalRead(_clock_pin)) || (!digitalRead(_data_pin))) {
+    if ((uint32_t)(micros() - start) >= _timeout_us) {
+      _timed_out = true;
+      pull_high(_clock_pin);
+      pull_high(_data_pin);
+      return;
+    }
+  } // wait for mouse to switch modes
   pull_low(_clock_pin); // put a hold on the incoming data.
 }
 
 int16_t * PS2Mouse::report(int16_t data[]) {
+  if (_timed_out) {
+    data[0] = 0;
+    data[1] = 0;
+    data[2] = 0;
+    return data;
+  }
   // Next slow function called manually since it is extremely slow
 //  write(0xeb); // Send Read Data
   read_byte(); // Read Ack Byte
   data[0] = read(); // Status bit
   data[1] = read_movement_x(data[0]); // X Movement Packet
   data[2] = read_movement_y(data[0]); // Y Movement Packet
+  if (_timed_out) {
+    data[0] = 0;
+    data[1] = 0;
+    data[2] = 0;
+  }
   return data;
 }
 
@@ -177,26 +220,30 @@ int PS2Mouse::read() {
 }
 
 int8_t PS2Mouse::read_byte() {
+  if (_timed_out) return 0;
   int8_t data = 0;
   pull_high(_clock_pin);
   pull_high(_data_pin);
   delayMicroseconds(50);
-  while (digitalRead(_clock_pin)) {;}
+  if (!wait_clock(LOW)) return 0;
   delayMicroseconds(5);  // not sure why.
-  while (!digitalRead(_clock_pin)) {;} // eat start bit
+  if (!wait_clock(HIGH)) return 0; // eat start bit
   for (int i = 0; i < 8; i++) {
     bitWrite(data, i, read_bit());
+    if (_timed_out) return 0;
   }
-  read_bit(); // Partiy Bit
+  read_bit(); // Parity Bit
   read_bit(); // Stop bit should be 1
+  if (_timed_out) return 0;
   pull_low(_clock_pin);
   return data;
 }
 
 int PS2Mouse::read_bit() {
-  while (digitalRead(_clock_pin)) {;}
+  if (_timed_out) return 0;
+  if (!wait_clock(LOW)) return 0;
   int bit = digitalRead(_data_pin);
-  while (!digitalRead(_clock_pin)) {;}
+  if (!wait_clock(HIGH)) return 0;
   return bit;
 }
 

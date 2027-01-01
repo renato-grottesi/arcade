@@ -19,9 +19,22 @@
 #include "Asetniop.h"
 
 MPU6050 accelgyro;
+bool mpuConnected = false;
 
-Joystick_ JoystickLeft(0x03);
-Joystick_ JoystickRight(0x04);
+Joystick_ JoystickLeft(
+  0x03, JOYSTICK_TYPE_GAMEPAD,
+  20, 0,                  // 20 buttons (PLAYER_ONE uses 0..19), 0 hat switches
+  true, true, true,       // X, Y, Z
+  true, false, false,     // Rx, no Ry, no Rz
+  false, false, false, false, false // no unused simulator axes
+);
+Joystick_ JoystickRight(
+  0x04, JOYSTICK_TYPE_GAMEPAD,
+  20, 0,                  // 20 buttons (match JoystickLeft), 0 hat switches
+  true, true, true,       // X, Y, Z (match JoystickLeft)
+  true, false, false,     // Rx, no Ry, no Rz (match JoystickLeft)
+  false, false, false, false, false // no unused simulator axes
+);
 
 // Keyboard Matrix Size
 #define KMS 6
@@ -68,9 +81,18 @@ unsigned char cumulativeMask = 0x00;
 
 /* When it is positive, the pinball is in cool-down mode. */
 int16_t nudging = 0;
+int8_t lastPinballX = 0;
+int8_t lastPinballY = 0;
+
+/* USB enumeration state tracking (avoid sending HID reports mid-enumeration) */
+bool usbWasConfigured = false;
+unsigned long usbConfiguredAt = 0;
+bool initialHidSent = false;
+const unsigned long USB_SETTLE_MS = 500;
 
 Modes mode = Modes::PLAYER_TWO;
 Modes old_mode = mode;
+bool mirrorMode = false;
 
 /* LEDs Names */
 enum struct LEDN: byte{
@@ -107,6 +129,27 @@ static inline void led_off(LEDN LEDName) {
   digitalWrite(LEDcols[static_cast<byte>(LEDName)], HIGH);
 };
 
+static void resetJoysticks() {
+  JoystickLeft.setXAxis(0);
+  JoystickLeft.setYAxis(0);
+  JoystickLeft.setZAxis(0);
+  JoystickLeft.setRxAxis(0);
+  for (uint8_t b = 0; b < 20; b++) {
+    JoystickLeft.releaseButton(b);
+  }
+
+  JoystickRight.setXAxis(0);
+  JoystickRight.setYAxis(0);
+  JoystickRight.setZAxis(0);
+  JoystickRight.setRxAxis(0);
+  for (uint8_t b = 0; b < 20; b++) {
+    JoystickRight.releaseButton(b);
+  }
+
+  lastPinballX = 0;
+  lastPinballY = 0;
+}
+
 void setup() {
   Serial.begin(9600);
 
@@ -114,11 +157,23 @@ void setup() {
   Wire.begin();
   // Initialize and verify the accelerometer
   accelgyro.initialize();
-  Serial.println(accelgyro.testConnection() ? "MPU6050 connection successful" : "MPU6050 connection failed");
+  mpuConnected = accelgyro.testConnection();
+  Serial.println(mpuConnected ? "MPU6050 connection successful" : "MPU6050 connection failed");
 
-  // Initialize the joysticks
-  JoystickLeft.begin();
-  JoystickRight.begin();
+  // Initialize the joysticks in manual-send mode to avoid flooding USB HID
+  JoystickLeft.setXAxisRange(-1, 1);
+  JoystickLeft.setYAxisRange(-1, 1);
+  JoystickLeft.setZAxisRange(-1, 1);
+  JoystickLeft.setRxAxisRange(-1, 1);
+  JoystickLeft.begin(false);
+
+  JoystickRight.setXAxisRange(-1, 1);
+  JoystickRight.setYAxisRange(-1, 1);
+  JoystickRight.setZAxisRange(-1, 1);
+  JoystickRight.setRxAxisRange(-1, 1);
+  JoystickRight.begin(false);
+
+  resetJoysticks();
 
   // Set all rows as input pullup, connected directly to the buttons
   for (byte row=0; row<KMS; row++) {
@@ -154,6 +209,7 @@ void setup() {
   }
 
   trackball.initialize();
+  Keyboard.begin();
   Mouse.begin();
 }
 
@@ -166,6 +222,7 @@ void loop() {
   for (byte col=0; col<KMS; col++) {
     pinMode(cols[col], OUTPUT);
     digitalWrite(cols[col], LOW);
+    delayMicroseconds(10);
     for (byte row=0; row<KMS; row++) {
       keys[col*KMS+row]=!digitalRead(rows[row]);
     }
@@ -175,12 +232,14 @@ void loop() {
 // R4 singled to 4
   pinMode(49, OUTPUT);
   digitalWrite(49, LOW);
+  delayMicroseconds(10);
   KEY(R4) = !digitalRead(4);
   pinMode(49, INPUT);
 
 // L8 singled to 3
   pinMode(53, OUTPUT);
   digitalWrite(53, LOW);
+  delayMicroseconds(10);
   KEY(L8) = !digitalRead(3);
   pinMode(53, INPUT);
 
@@ -194,106 +253,174 @@ void loop() {
   Serial.println(" ");
 #endif
 
-  old_mode = mode;
-  if(KEY(P2) && KEY(P3) && KEY(C1)) mode = Modes::PLAYER_ONE;
-  if(KEY(P2) && KEY(P3) && KEY(C2)) mode = Modes::PLAYER_TWO;
-  if(KEY(P3) && KEY(P3) && KEY(C3)) mode = Modes::ASETNIOP;
-  if(KEY(P2) && KEY(P3) && KEY(C4)) mode = Modes::KEYBOARD_IMMEDIATE_MODE;
-  if(KEY(P2) && KEY(P3) && KEY(P4) && KEY(P5)) mode = Modes::PINBALL_JOY;
-  if(old_mode!=mode) {
-    Keyboard.releaseAll();
-    for(int b=0; b<32; b++) {
-      JoystickLeft.releaseButton(b);
-      JoystickRight.releaseButton(b);
+  bool keysChanged = false;
+  for (int k = 0; k < KMS*KMS; k++) {
+    if (old_keys[k] != keys[k]) {
+      keysChanged = true;
+      break;
     }
   }
 
-  /* Set unused axis to zero. */
-  JoystickRight.setZAxis(512);
-  JoystickRight.setRxAxis(512);
-  JoystickRight.setRyAxis(512);
-  JoystickRight.setRzAxis(512);
-  JoystickLeft.setRyAxis(512);
-  JoystickLeft.setRzAxis(512);
+  /* Track USB configuration so we don't transmit during enumeration */
+  bool usbConfigured = USBDevice.configured();
+  if (!usbConfigured) {
+    usbWasConfigured = false;
+    initialHidSent = false;
+  } else if (!usbWasConfigured) {
+    usbWasConfigured = true;
+    usbConfiguredAt = millis();
+    initialHidSent = false;
+  }
+  bool usbReady = usbConfigured && ((unsigned long)(millis() - usbConfiguredAt) >= USB_SETTLE_MS);
 
-  if(mode == Modes::PINBALL_JOY) {
-    JoystickLeft.setZAxis(512);
-    JoystickLeft.setRxAxis(512);
-    /* Allow joystick controls while not nudging. */
-    if(nudging<0) {
-      JoystickLeft.setXAxis(512+(KEY(LR)-KEY(LL))*512);
-      JoystickLeft.setYAxis(512+(KEY(LD)-KEY(LU))*512);
+  old_mode = mode;
+  if(KEY(P2) && KEY(P3) && KEY(C1)) mode = Modes::PLAYER_ONE;
+  if(KEY(P2) && KEY(P3) && KEY(C2)) mode = Modes::PLAYER_TWO;
+  if(KEY(P2) && KEY(P3) && KEY(C3)) mode = Modes::ASETNIOP;
+  if(KEY(P2) && KEY(P3) && KEY(C4)) mode = Modes::KEYBOARD_IMMEDIATE_MODE;
+  if(KEY(P2) && KEY(P3) && KEY(P4) && KEY(P5)) mode = Modes::PINBALL_JOY;
+
+  bool modeChanged = (old_mode != mode);
+  bool mirrorChanged = false;
+  if (modeChanged) {
+    mirrorMode = false;
+  } else if (mode == Modes::PLAYER_ONE && !(KEY(P2) && KEY(P3))) {
+    bool oldMirror = mirrorMode;
+    if (KEY(C4)) mirrorMode = true;
+    if (KEY(C3)) mirrorMode = false;
+    mirrorChanged = (oldMirror != mirrorMode);
+  }
+
+  bool leftDirty = false;
+  bool rightDirty = false;
+
+  if (modeChanged) {
+    if (usbReady) {
+      Keyboard.releaseAll();
     }
-    JoystickLeft.setButton(0, KEY(P2));
-    JoystickLeft.setButton(1, KEY(P3));
-    JoystickLeft.setButton(2, KEY(P4));
-    JoystickLeft.setButton(3, KEY(L1));
-    JoystickLeft.setButton(4, KEY(L7));
-    JoystickLeft.setButton(5, KEY(L8));
-    JoystickLeft.setButton(6, KEY(P1));
-    JoystickLeft.setButton(7, KEY(P5));
-    JoystickLeft.setButton(8, KEY(C1));
-    JoystickLeft.setButton(9, KEY(C2));
+    resetJoysticks();
+    leftDirty = true;
+    rightDirty = true;
+  } else if (mirrorChanged) {
+    resetJoysticks();
+    leftDirty = true;
+  }
+
+  if (mode == Modes::PINBALL_JOY) {
+    int8_t pinballX = lastPinballX;
+    int8_t pinballY = lastPinballY;
+
+    /* Allow joystick controls while not nudging. */
+    if (nudging < 0) {
+      pinballX = (int8_t)KEY(LR) - (int8_t)KEY(LL);
+      pinballY = (int8_t)KEY(LD) - (int8_t)KEY(LU);
+    }
+
+    if (keysChanged || modeChanged) {
+      JoystickLeft.setZAxis(0);
+      JoystickLeft.setRxAxis(0);
+      JoystickLeft.setButton(0, KEY(P2));
+      JoystickLeft.setButton(1, KEY(P3));
+      JoystickLeft.setButton(2, KEY(P4));
+      JoystickLeft.setButton(3, KEY(L1));
+      JoystickLeft.setButton(4, KEY(L7));
+      JoystickLeft.setButton(5, KEY(L8));
+      JoystickLeft.setButton(6, KEY(P1));
+      JoystickLeft.setButton(7, KEY(P5));
+      JoystickLeft.setButton(8, KEY(C1));
+      JoystickLeft.setButton(9, KEY(C2));
+      leftDirty = true;
+    }
 
     /* ax oscillate around 1100.
      * A powerfull enough side-nudge sends it below 100 or over 2100.
      * az oscillate around 3900.
      * A powerfull enogh push sends it above 4600.
      */
-    int16_t ax, ay, az;
-    accelgyro.getAcceleration(&ax, &ay, &az);
+    if (mpuConnected) {
+      int16_t ax, ay, az;
+      accelgyro.getAcceleration(&ax, &ay, &az);
 
-    if(nudging<0)
-    {
-      nudging = 0;
-      if(abs(ax-1100)>1000) {
-        nudging = 100;
-        if((ax-1100) > 0)
-          JoystickLeft.setXAxis(512+512); // right nudge
-        else
-          JoystickLeft.setXAxis(512-512); // left nudge
-      }
-      else if(abs(az-3900)>800) {
-        nudging = 100;
-        JoystickLeft.setYAxis(512-512); // front push
+      if (nudging < 0) {
+        nudging = 0;
+        if (abs(ax - 1100) > 1000) {
+          nudging = 100;
+          pinballX = ((ax - 1100) > 0) ? 1 : -1; // right / left nudge
+        } else if (abs(az - 3900) > 800) {
+          nudging = 100;
+          pinballY = -1; // front push
+        }
+      } else {
+        nudging--;
       }
     } else {
-      nudging--;
+      nudging = -1;
+    }
+
+    if (pinballX != lastPinballX || pinballY != lastPinballY || modeChanged) {
+      JoystickLeft.setXAxis(pinballX);
+      JoystickLeft.setYAxis(pinballY);
+      lastPinballX = pinballX;
+      lastPinballY = pinballY;
+      leftDirty = true;
     }
   }
 
-  if(mode == Modes::PLAYER_ONE) {
-    JoystickLeft.setXAxis(512+(KEY(LR)-KEY(LL))*512);
-    JoystickLeft.setYAxis(512+(KEY(LD)-KEY(LU))*512);
-    JoystickLeft.setButton(0, KEY(L6));
-    JoystickLeft.setButton(1, KEY(L2));
-    JoystickLeft.setButton(2, KEY(L5));
-    JoystickLeft.setButton(3, KEY(L1));
-    JoystickLeft.setButton(4, KEY(L7));
-    JoystickLeft.setButton(5, KEY(L8));
-    JoystickLeft.setButton(6, KEY(L3));
-    JoystickLeft.setButton(7, KEY(L4));
-    JoystickLeft.setButton(8, KEY(C1));
-    JoystickLeft.setButton(9, KEY(C2));
-    JoystickLeft.setZAxis(512+(KEY(RR)-KEY(RL))*512);
-    JoystickLeft.setRxAxis(512+(KEY(RD)-KEY(RU))*512);
-    JoystickLeft.setButton(10, KEY(R6));
-    JoystickLeft.setButton(11, KEY(R2));
-    JoystickLeft.setButton(12, KEY(R5));
-    JoystickLeft.setButton(13, KEY(R1));
-    JoystickLeft.setButton(14, KEY(R7));
-    JoystickLeft.setButton(15, KEY(R8));
-    JoystickLeft.setButton(16, KEY(R3));
-    JoystickLeft.setButton(17, KEY(R4));
-    JoystickLeft.setButton(18, KEY(C3));
-    JoystickLeft.setButton(19, KEY(C4));
+  if (mode == Modes::PLAYER_ONE && (keysChanged || modeChanged || mirrorChanged)) {
+    if (mirrorMode) {
+      // Mirror mode: right stick & action buttons mirror onto P1 gamepad (excluding Select/Start)
+      JoystickLeft.setXAxis((int8_t)(KEY(LR) || KEY(RR)) - (int8_t)(KEY(LL) || KEY(RL)));
+      JoystickLeft.setYAxis((int8_t)(KEY(LD) || KEY(RD)) - (int8_t)(KEY(LU) || KEY(RU)));
+      JoystickLeft.setZAxis(0);
+      JoystickLeft.setRxAxis(0);
+      JoystickLeft.setButton(0, KEY(L6) || KEY(R6));
+      JoystickLeft.setButton(1, KEY(L2) || KEY(R2));
+      JoystickLeft.setButton(2, KEY(L5) || KEY(R5));
+      JoystickLeft.setButton(3, KEY(L1) || KEY(R1));
+      JoystickLeft.setButton(4, KEY(L7) || KEY(R7));
+      JoystickLeft.setButton(5, KEY(L8) || KEY(R8));
+      JoystickLeft.setButton(6, KEY(L3) || KEY(R3));
+      JoystickLeft.setButton(7, KEY(L4) || KEY(R4));
+      JoystickLeft.setButton(8, KEY(C1));
+      JoystickLeft.setButton(9, KEY(C2));
+      for (uint8_t b = 10; b < 20; b++) {
+        JoystickLeft.setButton(b, 0);
+      }
+    } else {
+      // Normal 1P mode: right stick -> right thumbstick, right buttons -> L3/R3/D-pad
+      JoystickLeft.setXAxis((int8_t)KEY(LR) - (int8_t)KEY(LL));
+      JoystickLeft.setYAxis((int8_t)KEY(LD) - (int8_t)KEY(LU));
+      JoystickLeft.setButton(0, KEY(L6));
+      JoystickLeft.setButton(1, KEY(L2));
+      JoystickLeft.setButton(2, KEY(L5));
+      JoystickLeft.setButton(3, KEY(L1));
+      JoystickLeft.setButton(4, KEY(L7));
+      JoystickLeft.setButton(5, KEY(L8));
+      JoystickLeft.setButton(6, KEY(L3));
+      JoystickLeft.setButton(7, KEY(L4));
+      JoystickLeft.setButton(8, KEY(C1));
+      JoystickLeft.setButton(9, KEY(C2));
+      JoystickLeft.setZAxis((int8_t)KEY(RR) - (int8_t)KEY(RL));
+      JoystickLeft.setRxAxis((int8_t)KEY(RD) - (int8_t)KEY(RU));
+      JoystickLeft.setButton(10, KEY(R5) || KEY(R1)); // L3 (old b12, b13)
+      JoystickLeft.setButton(11, KEY(R6) || KEY(R2)); // R3 (old b10, b11)
+      JoystickLeft.setButton(12, KEY(R3));            // D-pad Up (old b16)
+      JoystickLeft.setButton(13, KEY(R8));            // D-pad Down (old b15)
+      JoystickLeft.setButton(14, KEY(R7));            // D-pad Left (old b14)
+      JoystickLeft.setButton(15, KEY(R4));            // D-pad Right (old b17)
+      JoystickLeft.setButton(16, 0);
+      JoystickLeft.setButton(17, 0);
+      JoystickLeft.setButton(18, 0);
+      JoystickLeft.setButton(19, 0);
+    }
+    leftDirty = true;
   }
 
-  if(mode == Modes::PLAYER_TWO) {
-    JoystickLeft.setZAxis(512);
-    JoystickLeft.setRxAxis(512);
-    JoystickLeft.setXAxis(512+(KEY(LR)-KEY(LL))*512);
-    JoystickLeft.setYAxis(512+(KEY(LD)-KEY(LU))*512);
+  if (mode == Modes::PLAYER_TWO && (keysChanged || modeChanged)) {
+    JoystickLeft.setZAxis(0);
+    JoystickLeft.setRxAxis(0);
+    JoystickLeft.setXAxis((int8_t)KEY(LR) - (int8_t)KEY(LL));
+    JoystickLeft.setYAxis((int8_t)KEY(LD) - (int8_t)KEY(LU));
     JoystickLeft.setButton(0, KEY(L6));
     JoystickLeft.setButton(1, KEY(L2));
     JoystickLeft.setButton(2, KEY(L5));
@@ -304,9 +431,12 @@ void loop() {
     JoystickLeft.setButton(7, KEY(L4));
     JoystickLeft.setButton(8, KEY(C1));
     JoystickLeft.setButton(9, KEY(C2));
-  
-    JoystickRight.setXAxis(512+(KEY(RR)-KEY(RL))*512);
-    JoystickRight.setYAxis(512+(KEY(RD)-KEY(RU))*512);
+    leftDirty = true;
+
+    JoystickRight.setZAxis(0);
+    JoystickRight.setRxAxis(0);
+    JoystickRight.setXAxis((int8_t)KEY(RR) - (int8_t)KEY(RL));
+    JoystickRight.setYAxis((int8_t)KEY(RD) - (int8_t)KEY(RU));
     JoystickRight.setButton(0, KEY(R6));
     JoystickRight.setButton(1, KEY(R2));
     JoystickRight.setButton(2, KEY(R5));
@@ -317,6 +447,18 @@ void loop() {
     JoystickRight.setButton(7, KEY(R4));
     JoystickRight.setButton(8, KEY(C3));
     JoystickRight.setButton(9, KEY(C4));
+    rightDirty = true;
+  }
+
+  if (usbReady) {
+    if (!initialHidSent) {
+      JoystickLeft.sendState();
+      JoystickRight.sendState();
+      initialHidSent = true;
+    } else {
+      if (leftDirty) JoystickLeft.sendState();
+      if (rightDirty) JoystickRight.sendState();
+    }
   }
 
   /**
@@ -344,15 +486,18 @@ void loop() {
   }
   trackball.report(data);
 
+  if (usbReady && !trackball.timed_out()) {
+    if (data[2] != 0 || data[1] != 0) {
+      Mouse.move(data[2], data[1], 0);
+    }
+    if ((data[0] & 0x1) && !(Mouse.isPressed(MOUSE_LEFT)))   Mouse.press(MOUSE_LEFT);
+    if (!(data[0] & 0x1) && (Mouse.isPressed(MOUSE_LEFT)))   Mouse.release(MOUSE_LEFT);
+    data[0] >>= 1;
+    if ((data[0] & 0x1) && !(Mouse.isPressed(MOUSE_RIGHT)))  Mouse.press(MOUSE_RIGHT);
+    if (!(data[0] & 0x1) && (Mouse.isPressed(MOUSE_RIGHT)))  Mouse.release(MOUSE_RIGHT);
+  }
 
-  Mouse.move(data[2], data[1], 0);
-  if((data[0]&0x1) && !(Mouse.isPressed(MOUSE_LEFT)))    Mouse.press(MOUSE_LEFT);
-  if(!(data[0]&0x1) && (Mouse.isPressed(MOUSE_LEFT)))    Mouse.release(MOUSE_LEFT);
-  data[0]>>=1;
-  if((data[0]&0x1) && !(Mouse.isPressed(MOUSE_RIGHT)))   Mouse.press(MOUSE_RIGHT);
-  if(!(data[0]&0x1) && (Mouse.isPressed(MOUSE_RIGHT)))   Mouse.release(MOUSE_RIGHT);
-
-  if(mode == Modes::ASETNIOP) {
+  if (usbReady && mode == Modes::ASETNIOP) {
     unsigned char pressedMask = 0x00;
     pressedMask |= (KEY(L1)) << 7;
     pressedMask |= (KEY(L2)) << 6;
@@ -362,7 +507,7 @@ void loop() {
     pressedMask |= (KEY(R2)) << 2;
     pressedMask |= (KEY(R3)) << 1;
     pressedMask |= (KEY(R4)) << 0;
-  
+
     if (pressedMask == 0 && cumulativeMask != 0) {
       Keyboard.write(asetniop_lut[cumulativeMask]);
       delay(50);
@@ -372,16 +517,16 @@ void loop() {
     }
   }
 
-  if(mode == Modes::KEYBOARD_IMMEDIATE_MODE) {
-    for(int k=0; k<KMS*KMS; k++) {
-      if(old_keys[k] != keys[k]) {
+  if (usbReady && mode == Modes::KEYBOARD_IMMEDIATE_MODE) {
+    for (int k = 0; k < KMS*KMS; k++) {
+      if (old_keys[k] != keys[k]) {
         if (keys[k]) {
-          Keyboard.press(immediate_keys[k]); 
+          Keyboard.press(immediate_keys[k]);
         } else {
-          Keyboard.release(immediate_keys[k]); 
+          Keyboard.release(immediate_keys[k]);
         }
       }
-    }    
+    }
   }
 
   for(int k=0; k<KMS*KMS; k++) {

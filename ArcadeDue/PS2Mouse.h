@@ -13,6 +13,9 @@ class PS2Mouse
     int _initialized;
     int _enabled;
     int _disabled;
+    bool _timed_out;
+    uint32_t _timeout_us;
+    bool wait_clock(int level);
     int8_t read_byte();
     int read_bit();
     int16_t read_movement_x(int);
@@ -36,6 +39,7 @@ class PS2Mouse
     void set_scaling_2_1();
     void set_scaling_1_1();
     void set_sample_rate(int);
+    bool timed_out() const;
 };
 
 #endif
