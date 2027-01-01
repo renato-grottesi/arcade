@@ -1,6 +1,7 @@
 #ifndef PS2Mouse_h
 
 #define PS2Mouse_h
+#include <Arduino.h>
 #define REMOTE 1
 #define STREAM 2
 
@@ -15,6 +16,21 @@ class PS2Mouse
     int _disabled;
     bool _timed_out;
     uint32_t _timeout_us;
+    Pio* _data_pio;
+    uint32_t _data_bit;
+    volatile uint8_t _isr_bit_count;
+    volatile uint8_t _isr_cur_byte;
+    volatile uint8_t _isr_parity;
+    volatile uint8_t _isr_pkt[3];
+    volatile uint8_t _isr_byte_idx;
+    volatile uint32_t _isr_last_bit_us;
+    volatile int16_t _accum_dx;
+    volatile int16_t _accum_dy;
+    volatile uint8_t _latest_status;
+    volatile bool _has_data;
+    static PS2Mouse* _isrInstance;
+    static void _isrThunk();
+    void handle_clock_falling();
     bool wait_clock(int level);
     int8_t read_byte();
     int read_bit();
@@ -39,6 +55,8 @@ class PS2Mouse
     void set_scaling_2_1();
     void set_scaling_1_1();
     void set_sample_rate(int);
+    void start_stream();
+    bool read_stream(int16_t data[]);
     bool timed_out() const;
 };
 

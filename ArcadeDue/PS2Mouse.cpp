@@ -8,6 +8,14 @@
 #include "HardwareSerial.h"
 #include "PS2Mouse.h"
 
+PS2Mouse* PS2Mouse::_isrInstance = NULL;
+
+void PS2Mouse::_isrThunk() {
+  if (_isrInstance) {
+    _isrInstance->handle_clock_falling();
+  }
+}
+
 PS2Mouse::PS2Mouse(int clock_pin, int data_pin, int mode) {
   _clock_pin = clock_pin;
   _data_pin = data_pin;
@@ -17,6 +25,105 @@ PS2Mouse::PS2Mouse(int clock_pin, int data_pin, int mode) {
   _enabled = false;
   _timed_out = false;
   _timeout_us = 25000;
+  _data_pio = NULL;
+  _data_bit = 0;
+  _isr_bit_count = 0;
+  _isr_cur_byte = 0;
+  _isr_parity = 0;
+  _isr_byte_idx = 0;
+  _isr_last_bit_us = 0;
+  _accum_dx = 0;
+  _accum_dy = 0;
+  _latest_status = 0;
+  _has_data = false;
+}
+
+void PS2Mouse::start_stream() {
+  _data_pio = g_APinDescription[_data_pin].pPort;
+  _data_bit = g_APinDescription[_data_pin].ulPin;
+  _isr_bit_count = 0;
+  _isr_byte_idx = 0;
+  _isr_last_bit_us = 0;
+  _accum_dx = 0;
+  _accum_dy = 0;
+  _latest_status = 0;
+  _has_data = false;
+  _isrInstance = this;
+
+  // Release clock & data lines so the PS/2 mouse can transmit asynchronously in STREAM mode
+  pull_high(_data_pin);
+  pull_high(_clock_pin);
+  attachInterrupt(digitalPinToInterrupt(_clock_pin), _isrThunk, FALLING);
+}
+
+void PS2Mouse::handle_clock_falling() {
+  uint32_t now = micros();
+  uint32_t dt = (uint32_t)(now - _isr_last_bit_us);
+  _isr_last_bit_us = now;
+
+  // Resynchronize framing after idle gaps between bytes or packets
+  if (dt > 10000) {
+    _isr_bit_count = 0;
+    _isr_byte_idx = 0;
+  } else if (dt > 2500) {
+    _isr_bit_count = 0;
+  }
+
+  uint8_t bit = (_data_pio->PIO_PDSR & _data_bit) ? 1 : 0;
+
+  if (_isr_bit_count == 0) {
+    if (bit != 0) return; // Start bit must be 0
+    _isr_cur_byte = 0;
+    _isr_parity = 0;
+    _isr_bit_count = 1;
+  } else if (_isr_bit_count <= 8) {
+    if (bit) {
+      _isr_cur_byte |= (1 << (_isr_bit_count - 1));
+      _isr_parity ^= 1;
+    }
+    _isr_bit_count++;
+  } else if (_isr_bit_count == 9) {
+    if ((_isr_parity ^ bit) != 1) { // Odd parity check
+      _isr_bit_count = 0;
+      _isr_byte_idx = 0;
+      return;
+    }
+    _isr_bit_count = 10;
+  } else {
+    _isr_bit_count = 0;
+    if (bit != 1) { // Stop bit must be 1
+      _isr_byte_idx = 0;
+      return;
+    }
+    if (_isr_byte_idx == 0 && !(_isr_cur_byte & 0x08)) {
+      // PS/2 status byte always has bit 3 == 1; stay resyncing until aligned
+      return;
+    }
+    _isr_pkt[_isr_byte_idx++] = _isr_cur_byte;
+    if (_isr_byte_idx == 3) {
+      _isr_byte_idx = 0;
+      uint8_t st = _isr_pkt[0];
+      int16_t dx = (st & 0x10) ? (int16_t)(_isr_pkt[1] | 0xFF00) : (int16_t)_isr_pkt[1];
+      int16_t dy = (st & 0x20) ? (int16_t)(_isr_pkt[2] | 0xFF00) : (int16_t)_isr_pkt[2];
+      _latest_status = st;
+      _accum_dx += dx;
+      _accum_dy += dy;
+      _has_data = true;
+    }
+  }
+}
+
+bool PS2Mouse::read_stream(int16_t data[]) {
+  if (!_has_data) return false;
+  noInterrupts();
+  data[0] = _latest_status;
+  data[1] = _accum_dx;
+  data[2] = _accum_dy;
+  _accum_dx = 0;
+  _accum_dy = 0;
+  _has_data = false;
+  interrupts();
+  return true;
 }
 
 bool PS2Mouse::timed_out() const {
@@ -119,6 +226,7 @@ void PS2Mouse::enable_data_reporting() {
     write(0xf4); // Send enable data reporting
     read_byte(); // Read Ack Byte
     _enabled = true;
+    _disabled = false;
   }
 }
 
@@ -128,6 +236,7 @@ void PS2Mouse::disable_data_reporting() {
     write(0xf5); // Send disable data reporting
     read_byte(); // Read Ack Byte
     _disabled = true;
+    _enabled = false;
   }
 }
 

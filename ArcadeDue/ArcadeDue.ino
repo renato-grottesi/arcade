@@ -42,6 +42,8 @@ const byte rows[KMS] = {42, 44, 46, 48, 50, 12};
 const byte cols[KMS] = {43, 45, 47, 49, 51, 53};
 byte keys[KMS*KMS] = {0, };
 byte old_keys[KMS*KMS] = {0, };
+unsigned long keyLockoutUntil[KMS*KMS] = {0, };
+const unsigned long KEY_DEBOUNCE_MS = 5;
 const byte immediate_keys[KMS*KMS] = {
   'q', 'w', 'e', 'r', 't', 'y',
   'u', 'i', 'o', 'p', 'a', 's',
@@ -65,9 +67,7 @@ enum struct Modes: byte{
   PLAYER_ONE,
   PLAYER_TWO,
   ASETNIOP,
-  KEYBOARD,
   PINBALL_JOY,
-  PINBALL_PC,
   KEYBOARD_IMMEDIATE_MODE,
 };
 
@@ -78,6 +78,8 @@ enum struct Modes: byte{
 PS2Mouse trackball(TRACKBALL_CLOCK, TRACKBALL_DATA, STREAM);
 
 unsigned char cumulativeMask = 0x00;
+unsigned long asetniopCooldownUntil = 0;
+const unsigned long ASETNIOP_COOLDOWN_MS = 50;
 
 /* Pinball accelerometer nudge state & tuning (MPU6050 @ +-2g, 20 Hz DLPF) */
 enum struct NudgeState: byte {
@@ -92,10 +94,12 @@ const int16_t NUDGE_BASE_TRACK_LIMIT = 600;   // Only adapt resting EMA baseline
 const unsigned long NUDGE_PULSE_MS = 80;      // Duration to hold digital nudge output
 const unsigned long NUDGE_COOLDOWN_MS = 400;  // Minimum lockout after nudge starts
 const unsigned long NUDGE_SETTLE_MS = 120;    // Continuous quiet time required to re-arm
+const unsigned long MPU_SAMPLE_MS = 5;        // Fixed 200 Hz sampling (independent of loop speed)
 
 NudgeState nudgeState = NudgeState::IDLE;
 unsigned long nudgeStartMs = 0;
 unsigned long nudgeQuietSinceMs = 0;
+unsigned long lastMpuSampleMs = 0;
 int8_t nudgeDirX = 0;
 int8_t nudgeDirY = 0;
 bool mpuBaseInit = false;
@@ -295,18 +299,26 @@ static void resetJoysticks() {
   lastNudgeY = 0;
 }
 
-void setup() {
-  Serial.begin(9600);
+static void sendMouseMove(int16_t dx, int16_t dy) {
+  while (dx != 0 || dy != 0) {
+    int8_t stepX = (dx > 127) ? 127 : (dx < -127 ? -127 : (int8_t)dx);
+    int8_t stepY = (dy > 127) ? 127 : (dy < -127 ? -127 : (int8_t)dy);
+    Mouse.move(stepX, stepY, 0);
+    dx -= stepX;
+    dy -= stepY;
+  }
+}
 
-  // The accelerometer needs I2C
+void setup() {
+  // The accelerometer needs I2C (400 kHz Fast Mode supported natively by MPU6050)
   Wire.begin();
+  Wire.setClock(400000);
   // Initialize and verify the accelerometer
   accelgyro.initialize();
   mpuConnected = accelgyro.testConnection();
   if (mpuConnected) {
     accelgyro.setDLPFMode(MPU6050_DLPF_BW_20);
   }
-  Serial.println(mpuConnected ? "MPU6050 connection successful" : "MPU6050 connection failed");
 
   // Initialize the joysticks in manual-send mode to avoid flooding USB HID
   JoystickLeft.setXAxisRange(-1, 1);
@@ -336,68 +348,64 @@ void setup() {
   pinMode(3, INPUT_PULLUP);
   pinMode(4, INPUT_PULLUP);
 
-  // Turn off all LEDs columns
-  for (byte col=22; col<40; col++) {
-    pinMode(col, OUTPUT);
-    digitalWrite(col, HIGH);
+  // Turn off all LED columns (only the 7 wired LED column pins)
+  for (byte c = 0; c < LED_COL_COUNT; c++) {
+    pinMode(ledColPins[c], OUTPUT);
+    digitalWrite(ledColPins[c], HIGH);
   }
 
-  // Turn off all LEDs rows
-  for (byte row=14; row<20; row++) {
-    pinMode(row, OUTPUT);
-    digitalWrite(row, LOW);
+  // Turn off all LED rows (only the 6 wired LED row pins)
+  for (byte r = 0; r < LED_ROW_COUNT; r++) {
+    pinMode(ledRowPins[r], OUTPUT);
+    digitalWrite(ledRowPins[r], LOW);
   }
 
   updateModeLeds();
   startLedTimer();
 
   trackball.initialize();
+  trackball.start_stream();
   Keyboard.begin();
   Mouse.begin();
 }
 
 void loop() {
+  unsigned long now = millis();
 
-  /* Read all the buttons */
-  for (byte col=0; col<KMS; col++) {
+  /* Read all the buttons into raw buffer, then apply eager 5 ms per-key debounce */
+  byte rawKeys[KMS*KMS];
+  for (byte col = 0; col < KMS; col++) {
     pinMode(cols[col], OUTPUT);
     digitalWrite(cols[col], LOW);
     delayMicroseconds(10);
-    for (byte row=0; row<KMS; row++) {
-      keys[col*KMS+row]=!digitalRead(rows[row]);
+    for (byte row = 0; row < KMS; row++) {
+      rawKeys[col*KMS + row] = !digitalRead(rows[row]);
     }
     pinMode(cols[col], INPUT);
   }
 
-// R4 singled to 4
+  // R4 singled to 4
   pinMode(49, OUTPUT);
   digitalWrite(49, LOW);
   delayMicroseconds(10);
-  KEY(R4) = !digitalRead(4);
+  rawKeys[static_cast<byte>(KN::R4)] = !digitalRead(4);
   pinMode(49, INPUT);
 
-// L8 singled to 3
+  // L8 singled to 3
   pinMode(53, OUTPUT);
   digitalWrite(53, LOW);
   delayMicroseconds(10);
-  KEY(L8) = !digitalRead(3);
+  rawKeys[static_cast<byte>(KN::L8)] = !digitalRead(3);
   pinMode(53, INPUT);
-
-#if 0
-  for (byte col=0; col<KMS; col++) {
-    for (byte row=0; row<KMS; row++) {
-      Serial.print(keys[col*KMS+row]);
-    }
-    Serial.print(" ");
-  }
-  Serial.println(" ");
-#endif
 
   bool keysChanged = false;
   for (int k = 0; k < KMS*KMS; k++) {
+    if (rawKeys[k] != keys[k] && (long)(now - keyLockoutUntil[k]) >= 0) {
+      keys[k] = rawKeys[k];
+      keyLockoutUntil[k] = now + KEY_DEBOUNCE_MS;
+    }
     if (old_keys[k] != keys[k]) {
       keysChanged = true;
-      break;
     }
   }
 
@@ -438,13 +446,15 @@ void loop() {
     if (usbReady) {
       Keyboard.releaseAll();
     }
+    cumulativeMask = 0;
     resetJoysticks();
     leftDirty = true;
     rightDirty = true;
     if (mode == Modes::PINBALL_JOY) {
       nudgeState = NudgeState::COOLDOWN;
-      nudgeStartMs = millis();
+      nudgeStartMs = now;
       nudgeQuietSinceMs = 0;
+      lastMpuSampleMs = now;
       nudgeDirX = 0;
       nudgeDirY = 0;
       mpuBaseInit = false;
@@ -476,58 +486,60 @@ void loop() {
     }
 
     if (mpuConnected) {
-      int16_t ax, ay, az;
-      accelgyro.getAcceleration(&ax, &ay, &az);
-      if (!mpuBaseInit) {
-        mpuBaseX = ax;
-        mpuBaseZ = az;
-        mpuBaseInit = true;
-      }
-
-      int16_t dx = (int16_t)(ax - mpuBaseX);
-      int16_t dz = (int16_t)(az - mpuBaseZ);
-      unsigned long now = millis();
-
-      // Slowly track resting tilt/drift only when calm and idle
-      if (nudgeState == NudgeState::IDLE &&
-          abs(dx) < NUDGE_BASE_TRACK_LIMIT &&
-          abs(dz) < NUDGE_BASE_TRACK_LIMIT) {
-        mpuBaseX += (ax - mpuBaseX) * 0.01f;
-        mpuBaseZ += (az - mpuBaseZ) * 0.01f;
-      }
-
-      if (nudgeState == NudgeState::IDLE) {
-        bool xOver = abs(dx) > NUDGE_X_THRESHOLD;
-        bool zOver = abs(dz) > NUDGE_Z_THRESHOLD;
-        if (xOver || zOver) {
-          if (xOver && (!zOver || abs(dx) >= abs(dz))) {
-            nudgeDirX = (dx > 0) ? 1 : -1; // right / left nudge
-            nudgeDirY = 0;
-          } else {
-            nudgeDirX = 0;
-            nudgeDirY = -1; // front push
-          }
-          nudgeState = NudgeState::PULSING;
-          nudgeStartMs = now;
-          nudgeQuietSinceMs = 0;
+      if ((unsigned long)(now - lastMpuSampleMs) >= MPU_SAMPLE_MS) {
+        lastMpuSampleMs = now;
+        int16_t ax, ay, az;
+        accelgyro.getAcceleration(&ax, &ay, &az);
+        if (!mpuBaseInit) {
+          mpuBaseX = ax;
+          mpuBaseZ = az;
+          mpuBaseInit = true;
         }
-      } else if (nudgeState == NudgeState::PULSING) {
-        if ((unsigned long)(now - nudgeStartMs) >= NUDGE_PULSE_MS) {
-          nudgeState = NudgeState::COOLDOWN;
-          nudgeDirX = 0;
-          nudgeDirY = 0;
-          nudgeQuietSinceMs = 0;
+
+        int16_t dx = (int16_t)(ax - mpuBaseX);
+        int16_t dz = (int16_t)(az - mpuBaseZ);
+
+        // Slowly track resting tilt/drift (~1 s EMA at 200 Hz) only when calm and idle
+        if (nudgeState == NudgeState::IDLE &&
+            abs(dx) < NUDGE_BASE_TRACK_LIMIT &&
+            abs(dz) < NUDGE_BASE_TRACK_LIMIT) {
+          mpuBaseX += (ax - mpuBaseX) * 0.005f;
+          mpuBaseZ += (az - mpuBaseZ) * 0.005f;
         }
-      } else { // NudgeState::COOLDOWN
-        if ((unsigned long)(now - nudgeStartMs) >= NUDGE_COOLDOWN_MS) {
-          if (abs(dx) < NUDGE_SETTLE_THRESHOLD && abs(dz) < NUDGE_SETTLE_THRESHOLD) {
-            if (nudgeQuietSinceMs == 0) {
-              nudgeQuietSinceMs = now;
-            } else if ((unsigned long)(now - nudgeQuietSinceMs) >= NUDGE_SETTLE_MS) {
-              nudgeState = NudgeState::IDLE;
+
+        if (nudgeState == NudgeState::IDLE) {
+          bool xOver = abs(dx) > NUDGE_X_THRESHOLD;
+          bool zOver = abs(dz) > NUDGE_Z_THRESHOLD;
+          if (xOver || zOver) {
+            if (xOver && (!zOver || abs(dx) >= abs(dz))) {
+              nudgeDirX = (dx > 0) ? 1 : -1; // right / left nudge
+              nudgeDirY = 0;
+            } else {
+              nudgeDirX = 0;
+              nudgeDirY = -1; // front push
             }
-          } else {
-            nudgeQuietSinceMs = 0; // still ringing, keep waiting
+            nudgeState = NudgeState::PULSING;
+            nudgeStartMs = now;
+            nudgeQuietSinceMs = 0;
+          }
+        } else if (nudgeState == NudgeState::PULSING) {
+          if ((unsigned long)(now - nudgeStartMs) >= NUDGE_PULSE_MS) {
+            nudgeState = NudgeState::COOLDOWN;
+            nudgeDirX = 0;
+            nudgeDirY = 0;
+            nudgeQuietSinceMs = 0;
+          }
+        } else { // NudgeState::COOLDOWN
+          if ((unsigned long)(now - nudgeStartMs) >= NUDGE_COOLDOWN_MS) {
+            if (abs(dx) < NUDGE_SETTLE_THRESHOLD && abs(dz) < NUDGE_SETTLE_THRESHOLD) {
+              if (nudgeQuietSinceMs == 0) {
+                nudgeQuietSinceMs = now;
+              } else if ((unsigned long)(now - nudgeQuietSinceMs) >= NUDGE_SETTLE_MS) {
+                nudgeState = NudgeState::IDLE;
+              }
+            } else {
+              nudgeQuietSinceMs = 0; // still ringing, keep waiting
+            }
           }
         }
       }
@@ -656,19 +668,14 @@ void loop() {
   }
 
   /**
-   * data[0]): Status Byte: 0x01=left button, 0x10=right button
+   * data[0]): Status Byte: 0x01=left button, 0x02=right button
    * data[1]): Movement Data: + is down - is up
    * data[2]): Movement Data: - is left + is right
   */
   int16_t data[3];
-
-  // The following function is the bottleneck of the firmware
-  trackball.write(0xeb); // Send Read Data
-  trackball.report(data);
-
-  if (usbReady && !trackball.timed_out()) {
+  if (trackball.read_stream(data) && usbReady) {
     if (data[2] != 0 || data[1] != 0) {
-      Mouse.move(data[2], data[1], 0);
+      sendMouseMove(data[2], data[1]);
     }
     if ((data[0] & 0x1) && !(Mouse.isPressed(MOUSE_LEFT)))   Mouse.press(MOUSE_LEFT);
     if (!(data[0] & 0x1) && (Mouse.isPressed(MOUSE_LEFT)))   Mouse.release(MOUSE_LEFT);
@@ -688,12 +695,17 @@ void loop() {
     pressedMask |= (KEY(R3)) << 1;
     pressedMask |= (KEY(R4)) << 0;
 
-    if (pressedMask == 0 && cumulativeMask != 0) {
-      Keyboard.write(asetniop_lut[cumulativeMask]);
-      delay(50);
-      cumulativeMask = 0;
-    } else {
-      cumulativeMask |= pressedMask;
+    if ((long)(now - asetniopCooldownUntil) >= 0) {
+      if (pressedMask == 0 && cumulativeMask != 0) {
+        char c = asetniop_lut[cumulativeMask];
+        if (c != 0) {
+          Keyboard.write(c);
+          asetniopCooldownUntil = now + ASETNIOP_COOLDOWN_MS;
+        }
+        cumulativeMask = 0;
+      } else {
+        cumulativeMask |= pressedMask;
+      }
     }
   }
 
