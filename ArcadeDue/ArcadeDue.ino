@@ -141,15 +141,136 @@ const byte LEDcols[] = {
   34, 34, 34, 34, 36, 36, 36, 36, 
 };
 
-static inline void led_on(LEDN LEDName) {
-  //   digitalWrite(LEDrows[static_cast<byte>(LEDName)], HIGH);
-  //   digitalWrite(LEDcols[static_cast<byte>(LEDName)], LOW);
-};
+const byte LED_ROW_COUNT = 6;
+const byte LED_COL_COUNT = 7;
+const byte ledRowPins[LED_ROW_COUNT] = {14, 15, 16, 17, 18, 19};
+const byte ledColPins[LED_COL_COUNT] = {26, 28, 30, 32, 34, 36, 38};
 
-static inline void led_off(LEDN LEDName) {
-  digitalWrite(LEDrows[static_cast<byte>(LEDName)], LOW);
-  digitalWrite(LEDcols[static_cast<byte>(LEDName)], HIGH);
-};
+Pio* ledRowPio[LED_ROW_COUNT];
+uint32_t ledRowBit[LED_ROW_COUNT];
+Pio* ledColPio[LED_COL_COUNT];
+uint32_t ledColBit[LED_COL_COUNT];
+
+volatile uint8_t ledColRows[LED_COL_COUNT] = {0, };
+volatile byte ledScanCol = 0;
+
+void TC3_Handler() {
+  TC_GetStatus(TC1, 0);
+
+  // Blank previous column first to prevent ghosting
+  ledColPio[ledScanCol]->PIO_SODR = ledColBit[ledScanCol];
+
+  // Find next active column (skips empty columns to maximize brightness)
+  byte nextCol = ledScanCol;
+  uint8_t rowBits = 0;
+  for (byte i = 0; i < LED_COL_COUNT; i++) {
+    nextCol = (nextCol + 1) % LED_COL_COUNT;
+    rowBits = ledColRows[nextCol];
+    if (rowBits != 0) break;
+  }
+  ledScanCol = nextCol;
+
+  // Set row anode levels for this column
+  for (byte r = 0; r < LED_ROW_COUNT; r++) {
+    if (rowBits & (1 << r)) {
+      ledRowPio[r]->PIO_SODR = ledRowBit[r];
+    } else {
+      ledRowPio[r]->PIO_CODR = ledRowBit[r];
+    }
+  }
+
+  // Enable column cathode if any LED in this column is lit
+  if (rowBits != 0) {
+    ledColPio[ledScanCol]->PIO_CODR = ledColBit[ledScanCol];
+  }
+}
+
+static void setLedInBuffer(uint8_t buf[LED_COL_COUNT], LEDN led) {
+  byte idx = static_cast<byte>(led);
+  byte rPin = LEDrows[idx];
+  byte cPin = LEDcols[idx];
+  for (byte c = 0; c < LED_COL_COUNT; c++) {
+    if (ledColPins[c] == cPin) {
+      for (byte r = 0; r < LED_ROW_COUNT; r++) {
+        if (ledRowPins[r] == rPin) {
+          buf[c] |= (1 << r);
+          return;
+        }
+      }
+    }
+  }
+}
+
+static void updateModeLeds() {
+  uint8_t buf[LED_COL_COUNT] = {0, };
+  setLedInBuffer(buf, LEDN::MS);
+
+  if (mode == Modes::PLAYER_TWO) {
+    setLedInBuffer(buf, LEDN::C1); setLedInBuffer(buf, LEDN::C2);
+    setLedInBuffer(buf, LEDN::C3); setLedInBuffer(buf, LEDN::C4);
+    setLedInBuffer(buf, LEDN::L1); setLedInBuffer(buf, LEDN::L2);
+    setLedInBuffer(buf, LEDN::L3); setLedInBuffer(buf, LEDN::L4);
+    setLedInBuffer(buf, LEDN::L5); setLedInBuffer(buf, LEDN::L6);
+    setLedInBuffer(buf, LEDN::L7); setLedInBuffer(buf, LEDN::L8);
+    setLedInBuffer(buf, LEDN::R1); setLedInBuffer(buf, LEDN::R2);
+    setLedInBuffer(buf, LEDN::R3); setLedInBuffer(buf, LEDN::R4);
+    setLedInBuffer(buf, LEDN::R5); setLedInBuffer(buf, LEDN::R6);
+    setLedInBuffer(buf, LEDN::R7); setLedInBuffer(buf, LEDN::R8);
+  } else if (mode == Modes::PLAYER_ONE) {
+    setLedInBuffer(buf, LEDN::C1); setLedInBuffer(buf, LEDN::C2);
+    setLedInBuffer(buf, mirrorMode ? LEDN::C4 : LEDN::C3);
+    setLedInBuffer(buf, LEDN::L1); setLedInBuffer(buf, LEDN::L2);
+    setLedInBuffer(buf, LEDN::L3); setLedInBuffer(buf, LEDN::L4);
+    setLedInBuffer(buf, LEDN::L5); setLedInBuffer(buf, LEDN::L6);
+    setLedInBuffer(buf, LEDN::L7); setLedInBuffer(buf, LEDN::L8);
+    setLedInBuffer(buf, LEDN::R1); setLedInBuffer(buf, LEDN::R2);
+    setLedInBuffer(buf, LEDN::R3); setLedInBuffer(buf, LEDN::R4);
+    setLedInBuffer(buf, LEDN::R5); setLedInBuffer(buf, LEDN::R6);
+    setLedInBuffer(buf, LEDN::R7); setLedInBuffer(buf, LEDN::R8);
+  } else if (mode == Modes::PINBALL_JOY) {
+    setLedInBuffer(buf, LEDN::P1); setLedInBuffer(buf, LEDN::P2);
+    setLedInBuffer(buf, LEDN::P3); setLedInBuffer(buf, LEDN::P4);
+    setLedInBuffer(buf, LEDN::P5);
+    setLedInBuffer(buf, LEDN::L1); setLedInBuffer(buf, LEDN::L7);
+    setLedInBuffer(buf, LEDN::L8);
+    setLedInBuffer(buf, LEDN::C1); setLedInBuffer(buf, LEDN::C2);
+  } else if (mode == Modes::ASETNIOP) {
+    setLedInBuffer(buf, LEDN::L1); setLedInBuffer(buf, LEDN::L2);
+    setLedInBuffer(buf, LEDN::L3); setLedInBuffer(buf, LEDN::L4);
+    setLedInBuffer(buf, LEDN::R1); setLedInBuffer(buf, LEDN::R2);
+    setLedInBuffer(buf, LEDN::R3); setLedInBuffer(buf, LEDN::R4);
+  } else if (mode == Modes::KEYBOARD_IMMEDIATE_MODE) {
+    for (byte i = 0; i <= static_cast<byte>(LEDN::L8); i++) {
+      setLedInBuffer(buf, static_cast<LEDN>(i));
+    }
+  }
+
+  for (byte c = 0; c < LED_COL_COUNT; c++) {
+    ledColRows[c] = buf[c];
+  }
+}
+
+static void startLedTimer() {
+  for (byte r = 0; r < LED_ROW_COUNT; r++) {
+    ledRowPio[r] = g_APinDescription[ledRowPins[r]].pPort;
+    ledRowBit[r] = g_APinDescription[ledRowPins[r]].ulPin;
+  }
+  for (byte c = 0; c < LED_COL_COUNT; c++) {
+    ledColPio[c] = g_APinDescription[ledColPins[c]].pPort;
+    ledColBit[c] = g_APinDescription[ledColPins[c]].ulPin;
+  }
+
+  pmc_set_writeprotect(false);
+  pmc_enable_periph_clk((uint32_t)TC3_IRQn);
+  TC_Configure(TC1, 0, TC_CMR_WAVE | TC_CMR_WAVSEL_UP_RC | TC_CMR_TCCLKS_TIMER_CLOCK4);
+  // 84 MHz / 128 = 656,250 Hz; 469 counts -> ~1,400 Hz (>=200 Hz full-frame across 7 cols)
+  TC_SetRC(TC1, 0, 469);
+  TC_Start(TC1, 0);
+  TC1->TC_CHANNEL[0].TC_IER = TC_IER_CPCS;
+  TC1->TC_CHANNEL[0].TC_IDR = ~TC_IER_CPCS;
+  NVIC_SetPriority(TC3_IRQn, 5); // lower priority than USB/SysTick
+  NVIC_EnableIRQ(TC3_IRQn);
+}
 
 static void resetJoysticks() {
   JoystickLeft.setXAxis(0);
@@ -227,21 +348,13 @@ void setup() {
     digitalWrite(row, LOW);
   }
 
-  // TODO: LED control
-  {
-    digitalWrite(26+4, LOW);
-    digitalWrite(26+6, LOW);
-    digitalWrite(26+8, LOW);
-    digitalWrite(26+10, LOW);
-  }
+  updateModeLeds();
+  startLedTimer();
 
   trackball.initialize();
   Keyboard.begin();
   Mouse.begin();
 }
-
-int cn=0;
-int cw=0;
 
 void loop() {
 
@@ -339,6 +452,10 @@ void loop() {
   } else if (mirrorChanged) {
     resetJoysticks();
     leftDirty = true;
+  }
+
+  if (modeChanged || mirrorChanged) {
+    updateModeLeds();
   }
 
   if (mode == Modes::PINBALL_JOY) {
@@ -545,22 +662,8 @@ void loop() {
   */
   int16_t data[3];
 
-  // TODO: LED control
-  {
-    led_on(LEDN::MS);
-    digitalWrite(15+cw, LOW);
-    cw = (cw+1) % 4;
-    digitalWrite(15+cw, HIGH);
-  }
   // The following function is the bottleneck of the firmware
   trackball.write(0xeb); // Send Read Data
-  // TODO: LED control
-  {
-    led_off(LEDN::MS);
-    digitalWrite(15+cw, LOW);
-    cw = (cw+1) % 4;
-    digitalWrite(15+cw, HIGH);
-  }
   trackball.report(data);
 
   if (usbReady && !trackball.timed_out()) {
