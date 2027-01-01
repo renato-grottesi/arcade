@@ -79,10 +79,32 @@ PS2Mouse trackball(TRACKBALL_CLOCK, TRACKBALL_DATA, STREAM);
 
 unsigned char cumulativeMask = 0x00;
 
-/* When it is positive, the pinball is in cool-down mode. */
-int16_t nudging = 0;
+/* Pinball accelerometer nudge state & tuning (MPU6050 @ +-2g, 20 Hz DLPF) */
+enum struct NudgeState: byte {
+  IDLE,
+  PULSING,
+  COOLDOWN,
+};
+const int16_t NUDGE_X_THRESHOLD = 1700;       // Flipper mash peaks ~960; real side nudges 2000..4200
+const int16_t NUDGE_Z_THRESHOLD = 1600;       // Flipper mash peaks ~470; real front pushes 2000..3500
+const int16_t NUDGE_SETTLE_THRESHOLD = 800;   // Cabinet must settle below this before re-arming
+const int16_t NUDGE_BASE_TRACK_LIMIT = 600;   // Only adapt resting EMA baseline while calm
+const unsigned long NUDGE_PULSE_MS = 80;      // Duration to hold digital nudge output
+const unsigned long NUDGE_COOLDOWN_MS = 400;  // Minimum lockout after nudge starts
+const unsigned long NUDGE_SETTLE_MS = 120;    // Continuous quiet time required to re-arm
+
+NudgeState nudgeState = NudgeState::IDLE;
+unsigned long nudgeStartMs = 0;
+unsigned long nudgeQuietSinceMs = 0;
+int8_t nudgeDirX = 0;
+int8_t nudgeDirY = 0;
+bool mpuBaseInit = false;
+float mpuBaseX = 0.0f;
+float mpuBaseZ = 0.0f;
 int8_t lastPinballX = 0;
 int8_t lastPinballY = 0;
+int8_t lastNudgeX = 0;
+int8_t lastNudgeY = 0;
 
 /* USB enumeration state tracking (avoid sending HID reports mid-enumeration) */
 bool usbWasConfigured = false;
@@ -148,6 +170,8 @@ static void resetJoysticks() {
 
   lastPinballX = 0;
   lastPinballY = 0;
+  lastNudgeX = 0;
+  lastNudgeY = 0;
 }
 
 void setup() {
@@ -158,6 +182,9 @@ void setup() {
   // Initialize and verify the accelerometer
   accelgyro.initialize();
   mpuConnected = accelgyro.testConnection();
+  if (mpuConnected) {
+    accelgyro.setDLPFMode(MPU6050_DLPF_BW_20);
+  }
   Serial.println(mpuConnected ? "MPU6050 connection successful" : "MPU6050 connection failed");
 
   // Initialize the joysticks in manual-send mode to avoid flooding USB HID
@@ -301,21 +328,20 @@ void loop() {
     resetJoysticks();
     leftDirty = true;
     rightDirty = true;
+    if (mode == Modes::PINBALL_JOY) {
+      nudgeState = NudgeState::COOLDOWN;
+      nudgeStartMs = millis();
+      nudgeQuietSinceMs = 0;
+      nudgeDirX = 0;
+      nudgeDirY = 0;
+      mpuBaseInit = false;
+    }
   } else if (mirrorChanged) {
     resetJoysticks();
     leftDirty = true;
   }
 
   if (mode == Modes::PINBALL_JOY) {
-    int8_t pinballX = lastPinballX;
-    int8_t pinballY = lastPinballY;
-
-    /* Allow joystick controls while not nudging. */
-    if (nudging < 0) {
-      pinballX = (int8_t)KEY(LR) - (int8_t)KEY(LL);
-      pinballY = (int8_t)KEY(LD) - (int8_t)KEY(LU);
-    }
-
     if (keysChanged || modeChanged) {
       JoystickLeft.setZAxis(0);
       JoystickLeft.setRxAxis(0);
@@ -332,36 +358,87 @@ void loop() {
       leftDirty = true;
     }
 
-    /* ax oscillate around 1100.
-     * A powerfull enough side-nudge sends it below 100 or over 2100.
-     * az oscillate around 3900.
-     * A powerfull enogh push sends it above 4600.
-     */
     if (mpuConnected) {
       int16_t ax, ay, az;
       accelgyro.getAcceleration(&ax, &ay, &az);
+      if (!mpuBaseInit) {
+        mpuBaseX = ax;
+        mpuBaseZ = az;
+        mpuBaseInit = true;
+      }
 
-      if (nudging < 0) {
-        nudging = 0;
-        if (abs(ax - 1100) > 1000) {
-          nudging = 100;
-          pinballX = ((ax - 1100) > 0) ? 1 : -1; // right / left nudge
-        } else if (abs(az - 3900) > 800) {
-          nudging = 100;
-          pinballY = -1; // front push
+      int16_t dx = (int16_t)(ax - mpuBaseX);
+      int16_t dz = (int16_t)(az - mpuBaseZ);
+      unsigned long now = millis();
+
+      // Slowly track resting tilt/drift only when calm and idle
+      if (nudgeState == NudgeState::IDLE &&
+          abs(dx) < NUDGE_BASE_TRACK_LIMIT &&
+          abs(dz) < NUDGE_BASE_TRACK_LIMIT) {
+        mpuBaseX += (ax - mpuBaseX) * 0.01f;
+        mpuBaseZ += (az - mpuBaseZ) * 0.01f;
+      }
+
+      if (nudgeState == NudgeState::IDLE) {
+        bool xOver = abs(dx) > NUDGE_X_THRESHOLD;
+        bool zOver = abs(dz) > NUDGE_Z_THRESHOLD;
+        if (xOver || zOver) {
+          if (xOver && (!zOver || abs(dx) >= abs(dz))) {
+            nudgeDirX = (dx > 0) ? 1 : -1; // right / left nudge
+            nudgeDirY = 0;
+          } else {
+            nudgeDirX = 0;
+            nudgeDirY = -1; // front push
+          }
+          nudgeState = NudgeState::PULSING;
+          nudgeStartMs = now;
+          nudgeQuietSinceMs = 0;
         }
-      } else {
-        nudging--;
+      } else if (nudgeState == NudgeState::PULSING) {
+        if ((unsigned long)(now - nudgeStartMs) >= NUDGE_PULSE_MS) {
+          nudgeState = NudgeState::COOLDOWN;
+          nudgeDirX = 0;
+          nudgeDirY = 0;
+          nudgeQuietSinceMs = 0;
+        }
+      } else { // NudgeState::COOLDOWN
+        if ((unsigned long)(now - nudgeStartMs) >= NUDGE_COOLDOWN_MS) {
+          if (abs(dx) < NUDGE_SETTLE_THRESHOLD && abs(dz) < NUDGE_SETTLE_THRESHOLD) {
+            if (nudgeQuietSinceMs == 0) {
+              nudgeQuietSinceMs = now;
+            } else if ((unsigned long)(now - nudgeQuietSinceMs) >= NUDGE_SETTLE_MS) {
+              nudgeState = NudgeState::IDLE;
+            }
+          } else {
+            nudgeQuietSinceMs = 0; // still ringing, keep waiting
+          }
+        }
       }
     } else {
-      nudging = -1;
+      nudgeState = NudgeState::IDLE;
+      nudgeDirX = 0;
+      nudgeDirY = 0;
     }
 
+    int8_t pinballX = (int8_t)KEY(LR) - (int8_t)KEY(LL);
+    int8_t pinballY = (int8_t)KEY(LD) - (int8_t)KEY(LU);
     if (pinballX != lastPinballX || pinballY != lastPinballY || modeChanged) {
       JoystickLeft.setXAxis(pinballX);
       JoystickLeft.setYAxis(pinballY);
       lastPinballX = pinballX;
       lastPinballY = pinballY;
+      leftDirty = true;
+    }
+
+    int8_t nudgeX = (nudgeState == NudgeState::PULSING) ? nudgeDirX : 0;
+    int8_t nudgeY = (nudgeState == NudgeState::PULSING) ? nudgeDirY : 0;
+    if (nudgeX != lastNudgeX || nudgeY != lastNudgeY || modeChanged) {
+      JoystickLeft.setButton(12, nudgeY < 0); // D-pad Up: front push
+      JoystickLeft.setButton(13, 0);          // D-pad Down
+      JoystickLeft.setButton(14, nudgeX < 0); // D-pad Left: left nudge
+      JoystickLeft.setButton(15, nudgeX > 0); // D-pad Right: right nudge
+      lastNudgeX = nudgeX;
+      lastNudgeY = nudgeY;
       leftDirty = true;
     }
   }
